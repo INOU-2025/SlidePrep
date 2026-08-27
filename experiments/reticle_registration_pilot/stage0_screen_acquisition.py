@@ -155,6 +155,16 @@ def main():
         # Distinct from `category`, which only tracks the deduplicated set.
         family_counts = Counter(f for f in result.component_families if f in ("H", "V"))
         has_duplicate_family = any(c > 1 for c in family_counts.values())
+        row_i, row_j = tiles_by_index[i].nominal_row, tiles_by_index[j].nominal_row
+        # side_by_side: tiles differ in column, same row — the shared strip
+        # is narrow (X-overlap) but spans the tile's full height, so it
+        # catches a near-horizontal line almost whenever one is present, and
+        # a near-vertical line only rarely (roughly overlap_width / pitch).
+        # stacked: the reverse (wide strip, full width, catches near-vertical
+        # lines almost always). Empirically confirmed against real data —
+        # see the plan/session notes; this is not a code assumption, just a
+        # label for the report below.
+        adjacency = "side_by_side" if row_i == row_j else "stacked"
         record = {
             "tile_i": i,
             "tile_j": j,
@@ -165,10 +175,11 @@ def main():
             # was never grid-cleaned (no mask at all).
             "stem_i": mi[0] if mi is not None else None,
             "stem_j": mj[0] if mj is not None else None,
-            "nominal_row_i": tiles_by_index[i].nominal_row,
+            "nominal_row_i": row_i,
             "nominal_col_i": tiles_by_index[i].nominal_col,
-            "nominal_row_j": tiles_by_index[j].nominal_row,
+            "nominal_row_j": row_j,
             "nominal_col_j": tiles_by_index[j].nominal_col,
+            "adjacency": adjacency,
             "category": result.category,
             "component_angles": result.component_angles,
             "component_families": result.component_families,
@@ -179,6 +190,12 @@ def main():
             multi_line_edges.append(record)
         if has_duplicate_family:
             duplicate_family_edges.append(record)
+
+    crosstab = Counter((r["adjacency"], r["category"]) for r in edge_records)
+    adjacency_category_crosstab = {
+        adj: {cat: crosstab[(adj, cat)] for cat in sorted({c for _, c in crosstab})}
+        for adj in ("side_by_side", "stacked")
+    }
 
     tile_records = [
         {
@@ -200,6 +217,7 @@ def main():
         "category_counts": dict(counts),
         "num_multi_line_edges": len(multi_line_edges),
         "num_duplicate_family_edges": len(duplicate_family_edges),
+        "adjacency_category_crosstab": adjacency_category_crosstab,
         "tiles": tile_records,
         "edges": edge_records,
     }
@@ -214,7 +232,15 @@ def main():
           + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if multi_line_edges else " — consistent with the manuscript's assumption."))
     print(f"Duplicate-same-family edges found: {len(duplicate_family_edges)}"
           + (" — same orientation appearing twice in one overlap; either a real anomaly or the classifier fragmenting one line — inspect these." if duplicate_family_edges else " — consistent with at most one line per orientation per tile."))
-    print(f"Raw tile format: {format_report}")
+    print("\nAdjacency x category crosstab (side_by_side = tall/narrow strip, "
+          "expected to catch near-horizontal lines almost always and near-vertical rarely; "
+          "stacked = wide/short strip, the reverse):")
+    for adj in ("side_by_side", "stacked"):
+        row = adjacency_category_crosstab[adj]
+        total = sum(row.values())
+        formatted = ", ".join(f"{cat}={n} ({n/total:.1%})" for cat, n in row.items() if n)
+        print(f"  {adj} (n={total}): {formatted}")
+    print(f"\nRaw tile format: {format_report}")
     if format_report["any_lossy_compressed"]:
         print("WARNING: raw tiles include lossy-compressed formats (JPEG) — "
               "the --no-grid control arm (Decision 1) is required, not optional.")
