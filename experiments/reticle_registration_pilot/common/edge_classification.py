@@ -26,6 +26,11 @@ DEFAULT_MIN_COMPONENT_PIXELS = 15
 class EdgeClassification:
     category: str  # "none" | "horizontal_line" | "vertical_line" | "intersection"
     component_angles: list[float]  # fitted angle of every component considered, for spot-checking
+    component_families: list[str]  # "H" | "V" | "unclear" per component, same order as component_angles —
+    # lets a caller check for duplicate same-family components (e.g. two "H"
+    # entries), which the tile's grid pitch says shouldn't happen if each
+    # tile only ever shows one line per orientation — a validation signal
+    # distinct from `category`, which only tracks the deduplicated family set.
 
 
 def _fit_component_angle_deg(points_rc: np.ndarray) -> float:
@@ -94,7 +99,7 @@ def classify_overlap(
 
     parts = [s for s in (sub_i, sub_j) if s is not None]
     if not parts:
-        return EdgeClassification(category="none", component_angles=[])
+        return EdgeClassification(category="none", component_angles=[], component_families=[])
     if len(parts) == 2 and parts[0].shape != parts[1].shape:
         raise ValueError(
             f"Overlap sub-region shape mismatch: {parts[0].shape} vs {parts[1].shape} "
@@ -105,16 +110,17 @@ def classify_overlap(
     binary = (combined > 0).astype(np.uint8)
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
 
-    families: set[str] = set()
     angles: list[float] = []
+    per_component_families: list[str] = []
     for label in range(1, n_labels):  # label 0 is background
         if stats[label, cv2.CC_STAT_AREA] < min_component_pixels:
             continue
         ys, xs = np.where(labels == label)
         angle = _fit_component_angle_deg(np.column_stack([ys, xs]))
         angles.append(angle)
-        families.add(_angle_family(angle, angle_h, angle_v, angle_tolerance))
+        per_component_families.append(_angle_family(angle, angle_h, angle_v, angle_tolerance))
 
+    families = set(per_component_families)
     if not families:
         category = "none"
     elif families == {"H"}:
@@ -128,4 +134,4 @@ def classify_overlap(
         # an intersection" assumption needs to be checked against.
         category = "intersection"
 
-    return EdgeClassification(category=category, component_angles=angles)
+    return EdgeClassification(category=category, component_angles=angles, component_families=per_component_families)

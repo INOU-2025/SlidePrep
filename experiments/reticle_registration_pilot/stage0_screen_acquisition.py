@@ -121,6 +121,7 @@ def main():
     edge_records = []
     counts = Counter()
     intersection_edges = []
+    duplicate_family_edges = []
 
     for i, j in edges:
         rect = overlap_rect_local(aligner, i, j)
@@ -135,6 +136,16 @@ def main():
 
         result = classify_overlap(mask_i, local_i, mask_j, local_j)
         counts[result.category] += 1
+        # Validation signal (not a category): does the SAME family (H or V)
+        # appear in more than one component? The chamber's grid pitch implies
+        # each tile shows at most one line per orientation, so this shouldn't
+        # happen — if it does, it's either a real anomaly (e.g. a second,
+        # closer-spaced line near a sub-grid marking) or the classifier
+        # fragmenting one real line into disconnected pieces (an inpainting
+        # gap, JPEG noise) that happened to both still fit the same family.
+        # Distinct from `category`, which only tracks the deduplicated set.
+        family_counts = Counter(f for f in result.component_families if f in ("H", "V"))
+        has_duplicate_family = any(c > 1 for c in family_counts.values())
         record = {
             "tile_i": i,
             "tile_j": j,
@@ -151,10 +162,14 @@ def main():
             "nominal_col_j": tiles_by_index[j].nominal_col,
             "category": result.category,
             "component_angles": result.component_angles,
+            "component_families": result.component_families,
+            "has_duplicate_family": has_duplicate_family,
         }
         edge_records.append(record)
         if result.category == "intersection":
             intersection_edges.append(record)
+        if has_duplicate_family:
+            duplicate_family_edges.append(record)
 
     tile_records = [
         {
@@ -175,6 +190,7 @@ def main():
         "num_edges": len(edges),
         "category_counts": dict(counts),
         "num_intersection_edges": len(intersection_edges),
+        "num_duplicate_family_edges": len(duplicate_family_edges),
         "tiles": tile_records,
         "edges": edge_records,
     }
@@ -187,6 +203,8 @@ def main():
     print(f"Category counts: {dict(counts)}")
     print(f"Intersection edges found: {len(intersection_edges)}"
           + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if intersection_edges else " — consistent with the manuscript's assumption."))
+    print(f"Duplicate-same-family edges found: {len(duplicate_family_edges)}"
+          + (" — same orientation appearing twice in one overlap; either a real anomaly or the classifier fragmenting one line — inspect these." if duplicate_family_edges else " — consistent with at most one line per orientation per tile."))
     print(f"Raw tile format: {format_report}")
     if format_report["any_lossy_compressed"]:
         print("WARNING: raw tiles include lossy-compressed formats (JPEG) — "
