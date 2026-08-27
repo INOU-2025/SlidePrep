@@ -4,10 +4,13 @@
 Classifies every geometrically-adjacent tile pair using nominal grid geometry
 and the acquisition's *existing* per-tile inpaint masks (from one prior
 full-pipeline run over the whole acquisition — this script does not run the
-pipeline itself). Reports counts per category to support choosing a
-contiguous block with both line and no-line groups well represented, and
-verifies the manuscript's "overlap holds at most one line, never an
-intersection" assumption by flagging any edges classified as intersections.
+pipeline itself). Reports counts per category (see
+``common.edge_classification.CATEGORIES``) to support choosing a contiguous
+block with both line and no-line groups well represented, and verifies the
+manuscript's "overlap holds at most one line, never an intersection"
+assumption by flagging any edge classified as ``both_present_separate``,
+``both_present_merged``, or ``ambiguous_multi`` — the categories that mean
+more than one line is present in that overlap, whether touching or not.
 
 Also reports the raw acquisition tiles' actual file format/extension — the
 verification step for the JPEG-vs-TIFF confound (plan Decision 1): if the
@@ -120,7 +123,13 @@ def main():
     edges = nominal_edges(aligner)
     edge_records = []
     counts = Counter()
-    intersection_edges = []
+    # Categories meaning "more than one line present in this overlap" —
+    # exactly what the manuscript's "at most one line, never an
+    # intersection" assumption needs to be checked against.
+    # unclear_single_line is excluded: that's one line at the wrong angle,
+    # not more than one.
+    MULTI_LINE_CATEGORIES = {"both_present_separate", "both_present_merged", "ambiguous_multi"}
+    multi_line_edges = []
     duplicate_family_edges = []
 
     for i, j in edges:
@@ -166,8 +175,8 @@ def main():
             "has_duplicate_family": has_duplicate_family,
         }
         edge_records.append(record)
-        if result.category == "intersection":
-            intersection_edges.append(record)
+        if result.category in MULTI_LINE_CATEGORIES:
+            multi_line_edges.append(record)
         if has_duplicate_family:
             duplicate_family_edges.append(record)
 
@@ -189,7 +198,7 @@ def main():
         "num_tiles": len(tiles),
         "num_edges": len(edges),
         "category_counts": dict(counts),
-        "num_intersection_edges": len(intersection_edges),
+        "num_multi_line_edges": len(multi_line_edges),
         "num_duplicate_family_edges": len(duplicate_family_edges),
         "tiles": tile_records,
         "edges": edge_records,
@@ -201,8 +210,8 @@ def main():
 
     print(f"Tiles: {len(tiles)}  Edges: {len(edges)}")
     print(f"Category counts: {dict(counts)}")
-    print(f"Intersection edges found: {len(intersection_edges)}"
-          + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if intersection_edges else " — consistent with the manuscript's assumption."))
+    print(f"Multi-line edges found: {len(multi_line_edges)}"
+          + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if multi_line_edges else " — consistent with the manuscript's assumption."))
     print(f"Duplicate-same-family edges found: {len(duplicate_family_edges)}"
           + (" — same orientation appearing twice in one overlap; either a real anomaly or the classifier fragmenting one line — inspect these." if duplicate_family_edges else " — consistent with at most one line per orientation per tile."))
     print(f"Raw tile format: {format_report}")

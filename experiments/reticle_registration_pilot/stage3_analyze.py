@@ -4,8 +4,10 @@
 Cross-references Stage 0's classification (globally-indexed, from the whole
 acquisition) against Stage 2's capture (locally-indexed, scoped to the
 block) by filename stem — the two index spaces share no numbering
-relationship, only stems do. Reports, stratified by {none, horizontal_line,
-vertical_line, intersection}:
+relationship, only stems do. Reports, stratified by category (see
+``common.edge_classification.CATEGORIES`` — none / horizontal_line /
+vertical_line / both_present_separate / both_present_merged /
+unclear_single_line / ambiguous_multi):
 
   - discarded-edge counts per arm
   - per-edge error distributions per arm (pre-threshold only — the
@@ -44,8 +46,8 @@ import os
 from collections import defaultdict, Counter
 
 from common import json_utils
+from common.edge_classification import CATEGORIES
 
-CATEGORIES = ["none", "horizontal_line", "vertical_line", "intersection"]
 ANGLE_H = 1.7
 ANGLE_V = -88.3
 

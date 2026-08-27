@@ -38,11 +38,26 @@ python experiments/reticle_registration_pilot/stage0_screen_acquisition.py \
     --out experiments/reticle_registration_pilot/data/stage0_classification.json
 ```
 
-Reports: category counts (none / horizontal_line / vertical_line /
-intersection) across every geometrically-adjacent tile pair in the whole
-acquisition, any intersection edges found (tests the manuscript's "overlap
-holds at most one line" assumption), and the raw tiles' actual file format
-(tests whether the JPEG-vs-TIFF confound applies at all).
+Reports category counts across every geometrically-adjacent tile pair in the
+whole acquisition — `none` / `horizontal_line` / `vertical_line`, plus
+`both_present_separate` (two distinct components, one H one V — under
+8-connectivity, separate components can't be touching), `both_present_merged`
+(one component, but not elongated enough to be a simple line — the expected
+signature of a real touching crossing), `unclear_single_line` (one reliable,
+elongated component whose angle matches neither nominal family), and
+`ambiguous_multi` (anything else). The first three plus `none` are clean;
+the last four all mean "more than one line, or something not confidently a
+single line" — these are what tests the manuscript's "overlap holds at most
+one line, never an intersection" assumption (reported together as
+`num_multi_line_edges`, excluding `unclear_single_line` since that's one
+line at the wrong angle, not more than one). Also reports the raw tiles'
+actual file format (tests whether the JPEG-vs-TIFF confound applies at all).
+
+A component's angle is only trusted if it's elongated enough to plausibly be
+a line, not a blob — see `common/edge_classification.py`'s
+`DEFAULT_LINE_THICKNESS_PX`/`DEFAULT_RELIABLE_LENGTH_FACTOR`/
+`DEFAULT_MIN_ELONGATION_RATIO` if the chamber's actual line thickness differs
+from the ~22px default.
 
 **Stop here and read the report before doing anything else.**
 
@@ -111,9 +126,9 @@ drift — all stratified by line-presence category.
 
 **Before trusting any aggregate result**: manually spot-check a handful of
 edges in each stratum — both the classification and the reported Δshift
-numbers — against the real tile images and masks. The line/intersection
-classifier in `common/edge_classification.py` is new code with no ground
-truth beyond this kind of check.
+numbers — against the real tile images and masks. The classifier in
+`common/edge_classification.py` is new code with no ground truth beyond this
+kind of check.
 
 ## Layout
 
@@ -122,7 +137,7 @@ common/
   repo_path.py          # sys.path + chdir bootstrap so stage scripts can import src/main.py from anywhere
   json_utils.py          # numpy-aware json.dump wrapper (positions/shifts/errors are all numpy)
   edge_geometry.py        # nominal adjacency + overlap regions, no registration — builds EdgeAligner but never calls .run()
-  edge_classification.py  # classifies an overlap's mask content as none/H-line/V-line/intersection
+  edge_classification.py  # classifies an overlap's mask content — see CATEGORIES for the full list
 stage0_screen_acquisition.py
 stage1_prepare_block.py
 stage2_capture_registration.py
