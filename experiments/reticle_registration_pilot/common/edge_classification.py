@@ -64,6 +64,16 @@ CATEGORIES = [
 
 
 @dataclass(frozen=True)
+class Component:
+    angle_deg: float
+    elongation: float
+    family: str  # "H" | "V" | "unclear" | "ambiguous_shape"
+    centroid_row: float
+    centroid_col: float
+    area: int
+
+
+@dataclass(frozen=True)
 class EdgeClassification:
     category: str  # one of CATEGORIES
     component_angles: list[float]  # fitted angle of every component considered, for spot-checking
@@ -119,6 +129,47 @@ def _angle_family(angle_deg: float, angle_h: float, angle_v: float, tolerance: f
     return "unclear"
 
 
+def find_components(
+    binary_mask: np.ndarray,
+    angle_h: float = DEFAULT_ANGLE_H,
+    angle_v: float = DEFAULT_ANGLE_V,
+    angle_tolerance: float = DEFAULT_ANGLE_TOLERANCE,
+    min_component_pixels: int = DEFAULT_MIN_COMPONENT_PIXELS,
+    line_thickness_px: float = DEFAULT_LINE_THICKNESS_PX,
+    reliable_length_factor: float = DEFAULT_RELIABLE_LENGTH_FACTOR,
+    min_elongation_ratio: float = DEFAULT_MIN_ELONGATION_RATIO,
+) -> list[Component]:
+    """Find every large-enough connected component in a binary mask and classify each.
+
+    Shared core used both by ``classify_overlap`` (on overlap-region crops)
+    and by pitch measurement (on full tile masks) — same reliability gate,
+    same family assignment, so the two analyses can't silently disagree
+    about what counts as a trustworthy line.
+    """
+    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
+
+    components: list[Component] = []
+    for label in range(1, n_labels):  # label 0 is background
+        area = stats[label, cv2.CC_STAT_AREA]
+        if area < min_component_pixels:
+            continue
+        ys, xs = np.where(labels == label)
+        angle, elongation = _fit_angle_and_elongation_deg(np.column_stack([ys, xs]))
+
+        longer_extent = max(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT])
+        reliable = (
+            longer_extent >= reliable_length_factor * line_thickness_px
+            and elongation >= min_elongation_ratio
+        )
+        family = "ambiguous_shape" if not reliable else _angle_family(angle, angle_h, angle_v, angle_tolerance)
+        cx, cy = centroids[label]  # cv2 centroids are (x, y) i.e. (col, row)
+        components.append(Component(
+            angle_deg=angle, elongation=elongation, family=family,
+            centroid_row=float(cy), centroid_col=float(cx), area=int(area),
+        ))
+    return components
+
+
 def classify_overlap(
     mask_i: np.ndarray,
     local_i: tuple[int, int, int, int],
@@ -164,26 +215,12 @@ def classify_overlap(
     combined = parts[0].copy() if len(parts) == 1 else np.maximum(parts[0], parts[1])
 
     binary = (combined > 0).astype(np.uint8)
-    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-
-    angles: list[float] = []
-    per_component_families: list[str] = []
-    for label in range(1, n_labels):  # label 0 is background
-        if stats[label, cv2.CC_STAT_AREA] < min_component_pixels:
-            continue
-        ys, xs = np.where(labels == label)
-        angle, elongation = _fit_angle_and_elongation_deg(np.column_stack([ys, xs]))
-        angles.append(angle)
-
-        longer_extent = max(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT])
-        reliable = (
-            longer_extent >= reliable_length_factor * line_thickness_px
-            and elongation >= min_elongation_ratio
-        )
-        if not reliable:
-            per_component_families.append("ambiguous_shape")
-        else:
-            per_component_families.append(_angle_family(angle, angle_h, angle_v, angle_tolerance))
+    components = find_components(
+        binary, angle_h, angle_v, angle_tolerance, min_component_pixels,
+        line_thickness_px, reliable_length_factor, min_elongation_ratio,
+    )
+    angles = [c.angle_deg for c in components]
+    per_component_families = [c.family for c in components]
 
     n = len(per_component_families)
     fam_set = set(per_component_families)

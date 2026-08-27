@@ -30,14 +30,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from glob import glob
 
 import cv2
+import numpy as np
 
 from common.repo_path import ensure_repo_root_on_path, chdir_to_repo_root
 from common.edge_geometry import build_nominal_aligner, list_tiles, nominal_edges, overlap_rect_local, find_grid_cleaned_mask
-from common.edge_classification import classify_overlap
+from common.edge_classification import classify_overlap, find_components
 from common import json_utils
 
 ensure_repo_root_on_path()
@@ -75,12 +76,71 @@ def check_raw_format(raw_dir: str) -> dict:
     }
 
 
+def measure_pitch_px(tiles, aligner, get_mask, family: str, min_lines_for_estimate: int = 3):
+    """Measure the reticle's real spacing for one line family, from full tile masks.
+
+    Not derived from config or declared metadata — measured directly from
+    the detected line positions, using the same reliability gate as
+    ``classify_overlap`` (via ``find_components``).
+
+    An 'H' line's position that matters is its Y (row) coordinate — it's
+    grouped by nominal grid row, because the grid pitch exceeds a tile's own
+    height (verified: pitch > max(tile_height, tile_width) whenever every
+    tile shows at most one line per orientation — see the duplicate-family
+    check), so every tile in the same row sees the same physical line. 'V'
+    is the mirror image, grouped by nominal grid column. One representative
+    global position per row/column (median across that row/column's tiles),
+    then the median of consecutive differences between those — a simple,
+    not exhaustive, period estimator; adequate for a pilot sanity check, not
+    a precision metrology tool.
+
+    Returns:
+        (measured_pitch_px, num_distinct_lines_used) — pitch is ``None`` if
+        fewer than ``min_lines_for_estimate`` distinct lines were found.
+    """
+    groups: dict[int, list[float]] = defaultdict(list)
+    for t in tiles:
+        found = get_mask(t.index)
+        if found is None:
+            continue
+        mask = found[1]
+        binary = (mask > 0).astype(np.uint8)
+        pos = aligner.metadata.tile_position(t.index)  # (row, col) nominal top-left, float
+        for c in find_components(binary):
+            if c.family != family:
+                continue
+            if family == "H":
+                global_pos = pos[0] + c.centroid_row
+                key = t.nominal_row
+            else:
+                global_pos = pos[1] + c.centroid_col
+                key = t.nominal_col
+            groups[key].append(global_pos)
+
+    representative = sorted(float(np.median(v)) for v in groups.values() if v)
+    if len(representative) < min_lines_for_estimate:
+        return None, len(representative)
+
+    diffs = np.diff(representative)
+    diffs = diffs[diffs > 1.0]  # defensive: drop near-zero noise, shouldn't occur after grouping
+    if len(diffs) == 0:
+        return None, len(representative)
+    return float(np.median(diffs)), len(representative)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--raw-dir", required=True, help="Directory of original raw acquisition tiles.")
     parser.add_argument("--cleaned-dir", required=True, help="Directory of already-processed tiles + inpaint_masks/ from one prior full-pipeline run.")
     parser.add_argument("--config", required=True, help="Path to the JSON config used for that acquisition.")
     parser.add_argument("--out", required=True, help="Output classification JSON path.")
+    parser.add_argument("--reticle-pitch-um", type=float, default=None,
+                         help="Optional: the chamber's known real-world line spacing, in "
+                              "micrometers (e.g. 1000 for a 1mm grid), from external metadata/"
+                              "specs. If given, converted to pixels via the config's pixel_size "
+                              "and compared against the pitch measured from the masks — a "
+                              "mismatch means something needs checking before trusting anything "
+                              "downstream. Purely a reporting/validation aid; not required.")
     args = parser.parse_args()
 
     # Resolve CLI paths against the original CWD before chdir_to_repo_root()
@@ -131,6 +191,7 @@ def main():
     MULTI_LINE_CATEGORIES = {"both_present_separate", "both_present_merged", "ambiguous_multi"}
     multi_line_edges = []
     duplicate_family_edges = []
+    unclear_edges = []
 
     for i, j in edges:
         rect = overlap_rect_local(aligner, i, j)
@@ -190,12 +251,48 @@ def main():
             multi_line_edges.append(record)
         if has_duplicate_family:
             duplicate_family_edges.append(record)
+        if result.category == "unclear_single_line":
+            unclear_edges.append(record)
 
     crosstab = Counter((r["adjacency"], r["category"]) for r in edge_records)
     adjacency_category_crosstab = {
         adj: {cat: crosstab[(adj, cat)] for cat in sorted({c for _, c in crosstab})}
         for adj in ("side_by_side", "stacked")
     }
+
+    # Geometric magnitudes — these are the numbers that end up in the
+    # manuscript, so report them directly rather than leaving them to be
+    # recomputed by hand from config/metadata each time.
+    tile_h_px, tile_w_px = (float(x) for x in aligner.metadata.tile_size(0))
+    overlap_width_px_x = stitching_config.overlap * tile_w_px  # side_by_side strip width
+    overlap_width_px_y = stitching_config.overlap * tile_h_px  # stacked strip height
+    pitch_h_px, n_h_lines = measure_pitch_px(tiles, aligner, get_mask, "H")
+    pitch_v_px, n_v_lines = measure_pitch_px(tiles, aligner, get_mask, "V")
+    expected_pitch_px = (
+        args.reticle_pitch_um / stitching_config.pixel_size if args.reticle_pitch_um is not None else None
+    )
+    geometry_report = {
+        "tile_size_px": {"height": tile_h_px, "width": tile_w_px},
+        "pixel_size_um": stitching_config.pixel_size,
+        "overlap_fraction_config": stitching_config.overlap,
+        "overlap_width_px_x_side_by_side": overlap_width_px_x,
+        "overlap_width_px_y_stacked": overlap_width_px_y,
+        # Measured directly from detected line positions in full tile masks
+        # (not from declared/config metadata) — see measure_pitch_px().
+        "measured_pitch_h_px": pitch_h_px,
+        "measured_pitch_h_num_lines": n_h_lines,
+        "measured_pitch_v_px": pitch_v_px,
+        "measured_pitch_v_num_lines": n_v_lines,
+        "expected_pitch_px_from_reticle_pitch_um": expected_pitch_px,
+        # How many overlap-widths fit in one pitch — the inverse of the
+        # "rare crossing" rate for the family/adjacency pairing where that
+        # family is NOT the dominant one (matches the crosstab's off-diagonal
+        # cells: V-in-side_by_side, H-in-stacked).
+        "pitch_v_over_overlap_x": (pitch_v_px / overlap_width_px_x) if pitch_v_px else None,
+        "pitch_h_over_overlap_y": (pitch_h_px / overlap_width_px_y) if pitch_h_px else None,
+    }
+
+    unclear_angles = [a for r in unclear_edges for a in r["component_angles"]]
 
     tile_records = [
         {
@@ -217,7 +314,9 @@ def main():
         "category_counts": dict(counts),
         "num_multi_line_edges": len(multi_line_edges),
         "num_duplicate_family_edges": len(duplicate_family_edges),
+        "num_unclear_single_line_edges": len(unclear_edges),
         "adjacency_category_crosstab": adjacency_category_crosstab,
+        "geometry": geometry_report,
         "tiles": tile_records,
         "edges": edge_records,
     }
@@ -232,6 +331,35 @@ def main():
           + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if multi_line_edges else " — consistent with the manuscript's assumption."))
     print(f"Duplicate-same-family edges found: {len(duplicate_family_edges)}"
           + (" — same orientation appearing twice in one overlap; either a real anomaly or the classifier fragmenting one line — inspect these." if duplicate_family_edges else " — consistent with at most one line per orientation per tile."))
+    print(f"Unclear_single_line edges found: {len(unclear_edges)}"
+          + (f" — angles: min={min(unclear_angles):.1f} max={max(unclear_angles):.1f} "
+             f"mean={sum(unclear_angles)/len(unclear_angles):.1f}. If this count is large, "
+             "either the angle tolerance around 1.7/-88.3 is miscalibrated, or the lines are "
+             "genuinely more tilted than declared — that would be a real finding about this data."
+             if unclear_edges else " — none; angle tolerance looks consistent with the data."))
+    print(f"\nGeometry (from config + measured directly from mask line positions):")
+    print(f"  Tile size: {geometry_report['tile_size_px']['height']:.0f} x {geometry_report['tile_size_px']['width']:.0f} px"
+          f"  pixel_size={geometry_report['pixel_size_um']} um/px  overlap_fraction(config)={geometry_report['overlap_fraction_config']}")
+    print(f"  Overlap width: X (side_by_side strip) = {overlap_width_px_x:.1f} px, "
+          f"Y (stacked strip) = {overlap_width_px_y:.1f} px")
+    if pitch_h_px is not None:
+        print(f"  Measured pitch, H family (Y-spacing): {pitch_h_px:.1f} px, from {n_h_lines} distinct lines "
+              f"— pitch/overlap_y = {geometry_report['pitch_h_over_overlap_y']:.1f}x")
+    else:
+        print(f"  Measured pitch, H family: could not estimate (only {n_h_lines} distinct lines found, need >= 3)")
+    if pitch_v_px is not None:
+        print(f"  Measured pitch, V family (X-spacing): {pitch_v_px:.1f} px, from {n_v_lines} distinct lines "
+              f"— pitch/overlap_x = {geometry_report['pitch_v_over_overlap_x']:.1f}x")
+    else:
+        print(f"  Measured pitch, V family: could not estimate (only {n_v_lines} distinct lines found, need >= 3)")
+    if expected_pitch_px is not None:
+        for label, measured in (("H", pitch_h_px), ("V", pitch_v_px)):
+            if measured is None:
+                continue
+            rel_diff = abs(measured - expected_pitch_px) / expected_pitch_px
+            flag = "OK" if rel_diff < 0.05 else "MISMATCH — check before proceeding"
+            print(f"  {label} vs expected {expected_pitch_px:.1f} px (from --reticle-pitch-um): "
+                  f"{rel_diff:.1%} difference [{flag}]")
     print("\nAdjacency x category crosstab (side_by_side = tall/narrow strip, "
           "expected to catch near-horizontal lines almost always and near-vertical rarely; "
           "stacked = wide/short strip, the reverse):")

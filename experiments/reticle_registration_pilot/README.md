@@ -35,8 +35,11 @@ python experiments/reticle_registration_pilot/stage0_screen_acquisition.py \
     --raw-dir /path/to/raw_686_tiles \
     --cleaned-dir /path/to/cleaned_686_tiles \
     --config config/production.json \
+    --reticle-pitch-um 1000 \
     --out experiments/reticle_registration_pilot/data/stage0_classification.json
 ```
+
+`--reticle-pitch-um` is optional (the chamber's known real-world line spacing, from external metadata/specs, e.g. 1000 for a 1mm grid) — if given, it's converted to pixels via the config's `pixel_size` and compared against the pitch *measured* from the masks; a mismatch beyond 5% is flagged for review before proceeding.
 
 Reports category counts across every geometrically-adjacent tile pair in the
 whole acquisition — `none` / `horizontal_line` / `vertical_line`, plus
@@ -58,6 +61,18 @@ a line, not a blob — see `common/edge_classification.py`'s
 `DEFAULT_LINE_THICKNESS_PX`/`DEFAULT_RELIABLE_LENGTH_FACTOR`/
 `DEFAULT_MIN_ELONGATION_RATIO` if the chamber's actual line thickness differs
 from the ~22px default.
+
+Also reports (under `geometry` in the JSON, and printed): the overlap width
+in pixels for both strip orientations, derived from config
+(`stitching.overlap x tile_size`) — not just declared, since these are the
+numbers that end up in a manuscript — and the reticle's real pitch, measured
+directly from detected line positions in the full tile masks (grouped by
+nominal grid row/column, since the pitch exceeds a tile's own dimensions so
+every tile in the same row/column sees the same physical line), independent
+of any external metadata. `num_unclear_single_line_edges` and the angles
+behind them are also reported: a large count would mean the ~15° angle
+tolerance around 1.7°/-88.3° is miscalibrated, or the lines are genuinely
+more tilted than declared — a real finding about the data either way.
 
 **Stop here and read the report before doing anything else.**
 
