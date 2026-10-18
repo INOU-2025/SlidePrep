@@ -1,91 +1,108 @@
-"""CLI script for batch-evaluating binarization methods on a directory of images."""
+"""CLI script for batch-comparing binarization methods on a directory of images.
+
+Calls :class:`~src.utils.binarization.BinarizationMethods` directly (not the
+pipeline's ``BinarizationStep``, which only runs the production method) and
+writes one binarized PNG per image into a folder per method for visual
+side-by-side comparison.
+
+Usage:
+    python src/utils/binarization/evaluate_binarization_methods.py <config> [--methods otsu,adaptive]
+"""
 
 import argparse
 import os
 import sys
-from pathlib import Path
 from glob import glob
-import numpy as np
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
 import cv2
+import numpy as np
 
 # Ensure project root is on path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from src.utils.binarization import BinarizationMethods, ThresholdMethod
 from src.utils.image_utils import get_supported_image_patterns, filter_images_by_suffix
-from src.steps import BinarizationStep
-from src.core.bootstrap import bootstrap
 
 
-def evaluate_binarization_methods(config_path: str):
-    """Evaluate different binarization methods on all images in a folder."""
+def parse_methods(spec: Optional[str]) -> List[ThresholdMethod]:
+    """Parse a comma-separated list of method names into ThresholdMethod values.
 
-    container = bootstrap(config_path)
+    Args:
+        spec: Comma-separated method names (case-insensitive), or None for all methods.
 
-    cfg = container.resolve("config")
-    logger = container.resolve("logger")
+    Returns:
+        Requested methods in order, without duplicates.
 
-    input_folder = cfg.general_config.input_path
-    suffix_filter = cfg.general_config.suffix_filter
+    Raises:
+        ValueError: If a name is not a known ThresholdMethod.
+    """
+    if spec is None:
+        return list(ThresholdMethod)
 
-    if not input_folder:
-        logger.error(
-            "input_path must be specified in the general config section")
-        return
+    valid = BinarizationMethods().get_available_methods()
+    methods: List[ThresholdMethod] = []
+    for name in spec.split(","):
+        name = name.strip().lower()
+        if not name:
+            continue
+        if name not in valid:
+            raise ValueError(
+                f"Unknown binarization method: '{name}'. Valid methods: {', '.join(valid)}"
+            )
+        method = ThresholdMethod(name)
+        if method not in methods:
+            methods.append(method)
 
-    if not os.path.exists(input_folder):
-        logger.error(f"Input folder not found: {input_folder}")
-        return
+    if not methods:
+        raise ValueError(f"No methods given. Valid methods: {', '.join(valid)}")
+    return methods
 
-    image_extensions = get_supported_image_patterns()
+
+def find_images(input_folder: str, suffix_filter: str) -> List[str]:
+    """Return sorted paths of supported images in input_folder matching suffix_filter."""
     images = []
-    for ext in image_extensions:
+    for ext in get_supported_image_patterns():
         images.extend(glob(os.path.join(input_folder, ext)))
         images.extend(glob(os.path.join(input_folder, ext.upper())))
+    return sorted(set(filter_images_by_suffix(images, suffix_filter)))
 
-    images = filter_images_by_suffix(images, suffix_filter)
-    if suffix_filter:
-        logger.info(f"Applied suffix filter: '{suffix_filter}'")
 
-    if not images:
-        if suffix_filter:
-            logger.error(
-                f"No images found with suffix '{suffix_filter}' in {input_folder}")
-        else:
-            logger.error(f"No supported images found in {input_folder}")
-        logger.error(f"Supported formats: {', '.join(image_extensions)}")
-        return
+def method_output_dir(output_base: str, method: ThresholdMethod) -> str:
+    """Return the output folder for a method's binarized images."""
+    return os.path.join(output_base, method.value)
 
-    logger.info(f"Found {len(images)} images to process in {input_folder}")
 
-    output_base_dir = cfg.debug_config.path
+def run_evaluation(
+    images: List[str],
+    methods: List[ThresholdMethod],
+    output_base: str,
+    logger: Any,
+) -> Dict[str, Any]:
+    """Binarize every image with every method and save the results as PNGs.
 
-    if not output_base_dir:
-        logger.error("debug_config.path must be specified in config")
-        return
+    Args:
+        images: Paths of the images to process.
+        methods: Methods to apply to each image.
+        output_base: Root folder; each method writes to ``<output_base>/<method>``.
+        logger: Logger exposing info/warning/error/debug.
 
-    logger.info(f"Output will be saved to: {output_base_dir}")
+    Returns:
+        Dict with ``processed`` (number of images loaded) and ``methods``
+        (per-method ``success``/``failed`` counts and written ``files``).
+    """
+    binarizer = BinarizationMethods(debug_callback=logger.debug)
 
-    methods = [
-        {
-            "name": "Combined Differential (Production)",
-            "config": {
-                "threshold_method": "combined_differential"
-            }
-        }
-    ]
-
-    method_dirs = {}
     for method in methods:
-        method_safe_name = method['name'].replace(
-            " ", "_").replace("(", "").replace(")", "").lower()
-        method_dir = os.path.join(output_base_dir, method_safe_name)
+        method_dir = method_output_dir(output_base, method)
         os.makedirs(method_dir, exist_ok=True)
-        method_dirs[method_safe_name] = method_dir
         logger.info(f"Created output directory: {method_dir}")
 
-    total_processed = 0
-    method_stats = {method['name']: {'success': 0,
-                                     'failed': 0, 'files': []} for method in methods}
+    stats: Dict[str, Any] = {
+        "processed": 0,
+        "methods": {m.value: {"success": 0, "failed": 0, "files": []} for m in methods},
+    }
 
     for image_path in images:
         fname = os.path.basename(image_path)
@@ -97,72 +114,132 @@ def evaluate_binarization_methods(config_path: str):
             continue
 
         logger.info(f"\nProcessing {fname} ({gray.shape[1]}x{gray.shape[0]})")
-        total_processed += 1
+        stats["processed"] += 1
 
         for method in methods:
-            method_name = method['name']
-            method_safe_name = method_name.replace(
-                " ", "_").replace("(", "").replace(")", "").lower()
-
+            method_stats = stats["methods"][method.value]
             try:
-                from src.config import BinarizationConfig
-                config = BinarizationConfig(**method['config'])
+                result_image = binarizer.apply_method(method, gray.copy())
+                output_path = os.path.join(
+                    method_output_dir(output_base, method), f"{base_name}_binarized.png")
+                if not cv2.imwrite(output_path, result_image):
+                    raise IOError(f"Could not write {output_path}")
 
-                step = BinarizationStep(config, container=container)
+                method_stats["success"] += 1
+                method_stats["files"].append(output_path)
 
-                result_image = step.run(gray.copy())
-
-                if result_image is not None:
-                    output_filename = f"{base_name}_binarized.png"
-                    output_path = os.path.join(
-                        method_dirs[method_safe_name], output_filename)
-
-                    cv2.imwrite(output_path, result_image)
-
-                    method_stats[method_name]['success'] += 1
-                    method_stats[method_name]['files'].append(output_path)
-
-                    white_pixels = np.sum(result_image == 255)
-                    total_pixels = result_image.size
-                    white_percent = 100 * white_pixels / total_pixels
-
-                    logger.info(
-                        f"  ✓ {method_name}: {white_percent:.1f}% white pixels → {output_path}")
-                else:
-                    method_stats[method_name]['failed'] += 1
-                    logger.warning(
-                        f"  ✗ {method_name}: Failed to create binary image")
-
+                white_percent = 100 * np.sum(result_image == 255) / result_image.size
+                logger.info(
+                    f"  ✓ {method.value}: {white_percent:.1f}% white pixels → {output_path}")
             except Exception as e:
-                method_stats[method_name]['failed'] += 1
-                logger.error(f"  ✗ {method_name}: Error - {e}")
+                method_stats["failed"] += 1
+                logger.error(f"  ✗ {method.value}: Error - {e}")
+
+    return stats
+
+
+def log_summary(stats: Dict[str, Any], input_folder: str, output_base: str, logger: Any) -> None:
+    """Log the batch processing summary for all methods."""
+    total_processed = stats["processed"]
 
     logger.info(f"\n{'='*60}")
-    logger.info(f"BATCH PROCESSING SUMMARY")
+    logger.info("BATCH PROCESSING SUMMARY")
     logger.info(f"{'='*60}")
     logger.info(f"Input folder: {input_folder}")
-    logger.info(f"Output folder: {output_base_dir}")
+    logger.info(f"Output folder: {output_base}")
     logger.info(f"Images processed: {total_processed}")
-    logger.info(f"")
+    logger.info("")
 
-    for method_name, stats in method_stats.items():
-        method_safe_name = method_name.replace(
-            " ", "_").replace("(", "").replace(")", "").lower()
-        success_rate = (stats['success'] / total_processed *
+    for method_name, method_stats in stats["methods"].items():
+        success_rate = (method_stats["success"] / total_processed *
                         100) if total_processed > 0 else 0
         logger.info(f"{method_name}:")
         logger.info(
-            f"  Success: {stats['success']}/{total_processed} ({success_rate:.1f}%)")
-        logger.info(f"  Failed: {stats['failed']}")
-        logger.info(f"  Output folder: {method_dirs[method_safe_name]}")
-        logger.info(f"  Files generated: {len(stats['files'])}")
-        logger.info(f"")
+            f"  Success: {method_stats['success']}/{total_processed} ({success_rate:.1f}%)")
+        logger.info(f"  Failed: {method_stats['failed']}")
+        logger.info(f"  Output folder: {os.path.join(output_base, method_name)}")
+        logger.info(f"  Files generated: {len(method_stats['files'])}")
+        logger.info("")
+
+
+def evaluate_binarization_methods(
+    config_path: str, methods: List[ThresholdMethod]
+) -> Optional[str]:
+    """Run the given binarization methods on all images in the configured input folder.
+
+    Args:
+        config_path: Path to the JSON/YAML config (``general.input_path``,
+            ``general.suffix_filter`` and the debug output path are used).
+        methods: Methods to compare.
+
+    Returns:
+        The output folder, or None if the run could not start.
+    """
+    from src.core.bootstrap import bootstrap
+
+    container = bootstrap(config_path)
+    cfg = container.resolve("config")
+    logger = container.resolve("logger")
+
+    input_folder = cfg.general_config.input_path
+    suffix_filter = cfg.general_config.suffix_filter
+
+    if not input_folder:
+        logger.error("input_path must be specified in the general config section")
+        return None
+
+    if not os.path.exists(input_folder):
+        logger.error(f"Input folder not found: {input_folder}")
+        return None
+
+    images = find_images(input_folder, suffix_filter)
+    if suffix_filter:
+        logger.info(f"Applied suffix filter: '{suffix_filter}'")
+
+    if not images:
+        if suffix_filter:
+            logger.error(
+                f"No images found with suffix '{suffix_filter}' in {input_folder}")
+        else:
+            logger.error(f"No supported images found in {input_folder}")
+        logger.error(f"Supported formats: {', '.join(get_supported_image_patterns())}")
+        return None
+
+    logger.info(f"Found {len(images)} images to process in {input_folder}")
+
+    output_base = cfg.debug_config.path
+    if not output_base:
+        logger.error("debug_config.path must be specified in config")
+        return None
+
+    logger.info(f"Output will be saved to: {output_base}")
+    logger.info(f"Methods: {', '.join(m.value for m in methods)}")
+
+    stats = run_evaluation(images, methods, output_base, logger)
+    log_summary(stats, input_folder, output_base, logger)
+    return output_base
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Evaluate binarization methods on a batch of images")
+        description="Compare binarization methods on a batch of images")
     parser.add_argument("config", help="Path to test config file")
+    parser.add_argument(
+        "--methods",
+        default=None,
+        help=("Comma-separated methods to run (default: all). "
+              f"Available: {', '.join(m.value for m in ThresholdMethod)}"),
+    )
     args = parser.parse_args()
 
-    evaluate_binarization_methods(args.config)
+    try:
+        selected_methods = parse_methods(args.methods)
+    except ValueError as e:
+        parser.error(str(e))
+
+    output_dir = evaluate_binarization_methods(args.config, selected_methods)
+    if output_dir:
+        print(f"Done. Results in {output_dir} (see the log for the summary)")
+    else:
+        print("Run did not start; see the log for details", file=sys.stderr)
+        sys.exit(1)

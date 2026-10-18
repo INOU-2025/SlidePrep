@@ -278,6 +278,7 @@ Batch evaluation of all binarization methods across a folder of images:
 
 ```bash
 python src/utils/binarization/evaluate_binarization_methods.py path/to/config.json
+# or a subset: --methods otsu,adaptive,combined_differential
 ```
 
 ### Grid Detection Testing

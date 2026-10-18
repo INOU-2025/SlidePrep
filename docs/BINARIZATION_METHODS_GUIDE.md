@@ -209,14 +209,14 @@ for method in methods_to_test:
 Use the evaluation script to compare methods across a folder of images:
 
 ```bash
-# Use the default test configuration
-python src/utils/binarization/evaluate_binarization_methods.py
+# Run all methods (the config path is required)
+python src/utils/binarization/evaluate_binarization_methods.py config/test/binarization.json
 
-# Use a custom configuration
-python src/utils/binarization/evaluate_binarization_methods.py path/to/config.json
+# Run a subset of methods
+python src/utils/binarization/evaluate_binarization_methods.py config/test/binarization.json --methods otsu,adaptive
 ```
 
-The script generates method-specific output folders, success/failure rates, and pixel-distribution statistics. See [`docs/BINARIZATION_EVALUATION.md`](BINARIZATION_EVALUATION.md) for full details.
+The script writes one folder of binarized PNGs per method and logs white-pixel percentages and success/failure counts. See [`docs/BINARIZATION_EVALUATION.md`](BINARIZATION_EVALUATION.md) for full details.
 
 ## Integration with Production System
 
