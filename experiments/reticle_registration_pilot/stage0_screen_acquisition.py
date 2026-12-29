@@ -2,20 +2,30 @@
 """Stage 0: screen the full acquisition's edges (no registration).
 
 Classifies every geometrically-adjacent tile pair using nominal grid geometry
-and the acquisition's *existing* per-tile inpaint masks (from one prior
-full-pipeline run over the whole acquisition — this script does not run the
-pipeline itself). Reports counts per category (see
-``common.edge_classification.CATEGORIES``) to support choosing a contiguous
-block with both line and no-line groups well represented, and verifies the
-manuscript's "overlap holds at most one line, never an intersection"
-assumption by flagging any edge classified as ``both_present_separate``,
-``both_present_merged``, or ``ambiguous_multi`` — the categories that mean
-more than one line is present in that overlap, whether touching or not.
+and each tile's REAL per-line detection data — obtained by running the
+production ``binarization -> grid_detection -> grid_refinement`` chain
+in-process, per raw tile, via ``common.detection_source.DetectionSource``
+(no ``src/`` modification; see that module's docstring). Reports counts per
+category (see ``common.edge_classification.CATEGORIES``) to support choosing
+a contiguous block with both line and no-line groups well represented, and
+verifies the manuscript's "overlap holds at most one line, never an
+intersection" assumption by flagging any edge classified as
+``both_present_separate`` or ``both_present_merged`` — the categories that
+mean more than one line is present in that overlap, whether touching or not.
 
 Also reports the raw acquisition tiles' actual file format/extension — the
 verification step for the JPEG-vs-TIFF confound (plan Decision 1): if the
 raw tiles are already lossless, that confound doesn't apply, but this must be
 checked, not assumed.
+
+A mask-consistency spot-check re-rasterizes a sample of tiles' independently
+re-computed detections (using ``item["contour"]`` — the ``target_thickness``-
+adjusted box, the exact geometry ``MaskCreationStep`` itself fills) and
+compares them pixel-for-pixel against ``--cleaned-dir``'s real, already-
+persisted ``inpaint_masks/*.png`` from the prior full-pipeline run. A
+mismatch means detection isn't deterministic across runs (or this config
+doesn't match the one that actually produced those masks) — a finding that
+has to be resolved before trusting anything else this script reports.
 
 Usage:
     python stage0_screen_acquisition.py \\
@@ -28,22 +38,24 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 from collections import Counter, defaultdict
-from glob import glob
 
 import cv2
 import numpy as np
 
 from common.repo_path import ensure_repo_root_on_path, chdir_to_repo_root
 from common.edge_geometry import build_nominal_aligner, list_tiles, nominal_edges, overlap_rect_local, find_grid_cleaned_mask
-from common.edge_classification import classify_overlap, find_components
+from common.edge_classification import classify_overlap
+from common.detection_source import DetectionSource
 from common import json_utils
 
 ensure_repo_root_on_path()
 
 from src.core.app_config_manager import AppConfigManager  # noqa: E402
+from src.utils.detection.models import Orientation  # noqa: E402
 
 
 def load_stitching_config(config_path: str, existing_dir_for_general_paths: str):
@@ -66,7 +78,7 @@ def load_stitching_config(config_path: str, existing_dir_for_general_paths: str)
 def check_raw_format(raw_dir: str) -> dict:
     """Report the file extensions actually present in the raw tile directory."""
     exts = Counter()
-    for path in glob(os.path.join(raw_dir, "*")):
+    for path in glob.glob(os.path.join(raw_dir, "*")):
         if os.path.isfile(path):
             exts[os.path.splitext(path)[1].lower()] += 1
     lossy = {".jpg", ".jpeg"}
@@ -76,23 +88,31 @@ def check_raw_format(raw_dir: str) -> dict:
     }
 
 
-def measure_pitch_px(tiles, aligner, get_mask, family: str, min_lines_for_estimate: int = 3):
-    """Measure the reticle's real spacing for one line family, from full tile masks.
+def find_raw_file_for_stem(raw_dir: str, stem: str) -> str | None:
+    """The raw file matching a cleaned-tile's stem (same stem, whatever the raw extension is)."""
+    matches = glob.glob(os.path.join(raw_dir, stem + ".*"))
+    return matches[0] if matches else None
 
-    Not derived from config or declared metadata — measured directly from
-    the detected line positions, using the same reliability gate as
-    ``classify_overlap`` (via ``find_components``).
+
+def measure_pitch_px(tiles, aligner, get_detections_for_tile, orientation: Orientation, min_lines_for_estimate: int = 3):
+    """Measure the reticle's real spacing for one line family, from real detected line centroids.
+
+    Not derived from config or declared metadata, and not re-fit from mask
+    pixels — read directly from ``GridRefinementStep``'s own ``centroid``
+    (an (x, y) pair in each tile's full-frame local pixel coordinates,
+    unaffected by ``expanded_rect``'s long-axis-only extension — see
+    ``_expand_min_rect`` in ``src/steps/grid_refinement.py``).
 
     An 'H' line's position that matters is its Y (row) coordinate — it's
     grouped by nominal grid row, because the grid pitch exceeds a tile's own
-    height (verified: pitch > max(tile_height, tile_width) whenever every
-    tile shows at most one line per orientation — see the duplicate-family
-    check), so every tile in the same row sees the same physical line. 'V'
-    is the mirror image, grouped by nominal grid column. One representative
-    global position per row/column (median across that row/column's tiles),
-    then the median of consecutive differences between those — a simple,
-    not exhaustive, period estimator; adequate for a pilot sanity check, not
-    a precision metrology tool.
+    height (every tile shows at most one line per orientation, enforced by
+    ``_filter_out_border_detections`` and asserted in
+    ``edge_classification._boxpoints_for_orientation``), so every tile in the
+    same row sees the same physical line. 'V' is the mirror image, grouped by
+    nominal grid column. One representative global position per row/column
+    (median across that row/column's tiles), then the median of consecutive
+    differences between those — a simple, not exhaustive, period estimator;
+    adequate for a pilot sanity check, not a precision metrology tool.
 
     Returns:
         (measured_pitch_px, num_distinct_lines_used) — pitch is ``None`` if
@@ -100,22 +120,21 @@ def measure_pitch_px(tiles, aligner, get_mask, family: str, min_lines_for_estima
     """
     groups: dict[int, list[float]] = defaultdict(list)
     for t in tiles:
-        found = get_mask(t.index)
-        if found is None:
+        detections = get_detections_for_tile(t.index)
+        if not detections:
             continue
-        mask = found[1]
-        binary = (mask > 0).astype(np.uint8)
+        items = detections.get(orientation, [])
+        if not items:
+            continue
+        cx, cy = items[0]["analysis"]["centroid"]  # (x, y) i.e. (col, row)
         pos = aligner.metadata.tile_position(t.index)  # (row, col) nominal top-left, float
-        for c in find_components(binary):
-            if c.family != family:
-                continue
-            if family == "H":
-                global_pos = pos[0] + c.centroid_row
-                key = t.nominal_row
-            else:
-                global_pos = pos[1] + c.centroid_col
-                key = t.nominal_col
-            groups[key].append(global_pos)
+        if orientation == Orientation.HORIZONTAL:
+            global_pos = pos[0] + cy
+            key = t.nominal_row
+        else:
+            global_pos = pos[1] + cx
+            key = t.nominal_col
+        groups[key].append(global_pos)
 
     representative = sorted(float(np.median(v)) for v in groups.values() if v)
     if len(representative) < min_lines_for_estimate:
@@ -128,6 +147,57 @@ def measure_pitch_px(tiles, aligner, get_mask, family: str, min_lines_for_estima
     return float(np.median(diffs)), len(representative)
 
 
+def rasterize_detections_to_mask(detections: dict, shape_hw: tuple[int, int]) -> np.ndarray:
+    """Mirrors MaskCreationStep.run(): fillPoly every accepted contour's ``item["contour"]``
+    (the ``target_thickness``-adjusted box) — the exact geometry the production pipeline
+    itself rasterizes, not ``expanded_rect``."""
+    mask = np.zeros(shape_hw, dtype=np.uint8)
+    for contour_list in detections.values():
+        for item in contour_list:
+            contour = item.get("contour")
+            if contour is None:
+                continue
+            cv2.fillPoly(mask, [np.asarray(contour, dtype=np.int32)], 255)
+    return mask
+
+
+def mask_consistency_spotcheck(
+    tiles, tile_mask_lookup, get_detections_for_tile, tile_shape_hw: tuple[int, int], sample_size: int
+) -> dict:
+    """For a sample of grid-cleaned tiles, compare a fresh re-rasterization of this
+    script's own re-computed detections against the real persisted mask from the
+    prior full-pipeline run. See module docstring — this is the check for Decision 5."""
+    candidates = [t for t in tiles if tile_mask_lookup[t.index] is not None]
+    if not candidates:
+        return {"num_checked": 0, "num_mismatched": 0, "mismatches": []}
+
+    step = max(1, len(candidates) // sample_size)
+    sample = candidates[::step][:sample_size]
+
+    mismatches = []
+    for t in sample:
+        stem, mask_path = tile_mask_lookup[t.index]
+        detections = get_detections_for_tile(t.index)
+        if not detections:
+            continue
+        rederived = rasterize_detections_to_mask(detections, tile_shape_hw)
+        persisted = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if persisted is None or persisted.shape != rederived.shape:
+            mismatches.append({"stem": stem, "reason": "missing_or_shape_mismatch"})
+            continue
+        persisted_binary = (persisted > 0)
+        rederived_binary = (rederived > 0)
+        if not np.array_equal(persisted_binary, rederived_binary):
+            diff_pixels = int(np.count_nonzero(persisted_binary != rederived_binary))
+            mismatches.append({"stem": stem, "reason": "pixel_mismatch", "diff_pixels": diff_pixels})
+
+    return {
+        "num_checked": len(sample),
+        "num_mismatched": len(mismatches),
+        "mismatches": mismatches,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--raw-dir", required=True, help="Directory of original raw acquisition tiles.")
@@ -138,9 +208,12 @@ def main():
                          help="Optional: the chamber's known real-world line spacing, in "
                               "micrometers (e.g. 1000 for a 1mm grid), from external metadata/"
                               "specs. If given, converted to pixels via the config's pixel_size "
-                              "and compared against the pitch measured from the masks — a "
+                              "and compared against the pitch measured from real detections — a "
                               "mismatch means something needs checking before trusting anything "
                               "downstream. Purely a reporting/validation aid; not required.")
+    parser.add_argument("--mask-check-sample-size", type=int, default=30,
+                         help="Number of grid-cleaned tiles to spot-check for mask consistency "
+                              "(Decision 5). Evenly spaced across all grid-cleaned tiles, not random.")
     args = parser.parse_args()
 
     # Resolve CLI paths against the original CWD before chdir_to_repo_root()
@@ -160,25 +233,41 @@ def main():
     if not os.path.isdir(mask_dir):
         raise SystemExit(
             f"No inpaint_masks/ found at {mask_dir} — the cleaned-dir must come from a prior "
-            "full-pipeline (non --no-grid) run before Stage 0 can classify anything."
+            "full-pipeline (non --no-grid) run before Stage 0 can spot-check anything."
         )
 
     aligner = build_nominal_aligner(args.cleaned_dir, stitching_config)
     tiles = list_tiles(aligner)
     tiles_by_index = {t.index: t for t in tiles}
 
-    mask_cache: dict[int, tuple[str, "cv2.typing.MatLike"] | None] = {}
+    # Computed once per tile: which channel is grid-cleaned (if any), from the
+    # ALREADY-PERSISTED masks — this only decides which tiles get a real
+    # detection re-run and supplies the mask-consistency check's comparison
+    # target. It never supplies classification data itself anymore.
+    tile_mask_lookup: dict[int, tuple[str, str] | None] = {
+        t.index: find_grid_cleaned_mask(t, mask_dir) for t in tiles
+    }
 
-    def get_mask(tile_index: int):
-        if tile_index not in mask_cache:
-            tile = tiles_by_index[tile_index]
-            found = find_grid_cleaned_mask(tile, mask_dir)
+    detection_source = DetectionSource(args.config)
+    detections_cache: dict[int, dict | None] = {}
+
+    def get_detections_for_tile(tile_index: int):
+        if tile_index not in detections_cache:
+            found = tile_mask_lookup[tile_index]
             if found is None:
-                mask_cache[tile_index] = None
+                detections_cache[tile_index] = None
             else:
-                stem, mask_path = found
-                mask_cache[tile_index] = (stem, cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE))
-        return mask_cache[tile_index]
+                stem, _mask_path = found
+                raw_path = find_raw_file_for_stem(args.raw_dir, stem)
+                if raw_path is None:
+                    raise SystemExit(f"No raw file found for stem '{stem}' in {args.raw_dir}")
+                detections_cache[tile_index] = detection_source.get_detections(raw_path)
+        return detections_cache[tile_index]
+
+    tile_h_px, tile_w_px = (float(x) for x in aligner.metadata.tile_size(0))
+    mask_consistency_report = mask_consistency_spotcheck(
+        tiles, tile_mask_lookup, get_detections_for_tile, (int(tile_h_px), int(tile_w_px)), args.mask_check_sample_size
+    )
 
     edges = nominal_edges(aligner)
     edge_records = []
@@ -186,12 +275,8 @@ def main():
     # Categories meaning "more than one line present in this overlap" —
     # exactly what the manuscript's "at most one line, never an
     # intersection" assumption needs to be checked against.
-    # unclear_single_line is excluded: that's one line at the wrong angle,
-    # not more than one.
-    MULTI_LINE_CATEGORIES = {"both_present_separate", "both_present_merged", "ambiguous_multi"}
+    MULTI_LINE_CATEGORIES = {"both_present_separate", "both_present_merged"}
     multi_line_edges = []
-    duplicate_family_edges = []
-    unclear_edges = []
 
     for i, j in edges:
         rect = overlap_rect_local(aligner, i, j)
@@ -199,23 +284,11 @@ def main():
             continue
         local_i, local_j = rect
 
-        mi = get_mask(i)
-        mj = get_mask(j)
-        mask_i = mi[1] if mi is not None else None
-        mask_j = mj[1] if mj is not None else None
+        detections_i = get_detections_for_tile(i)
+        detections_j = get_detections_for_tile(j)
 
-        result = classify_overlap(mask_i, local_i, mask_j, local_j)
+        result = classify_overlap(detections_i, local_i, detections_j, local_j)
         counts[result.category] += 1
-        # Validation signal (not a category): does the SAME family (H or V)
-        # appear in more than one component? The chamber's grid pitch implies
-        # each tile shows at most one line per orientation, so this shouldn't
-        # happen — if it does, it's either a real anomaly (e.g. a second,
-        # closer-spaced line near a sub-grid marking) or the classifier
-        # fragmenting one real line into disconnected pieces (an inpainting
-        # gap, JPEG noise) that happened to both still fit the same family.
-        # Distinct from `category`, which only tracks the deduplicated set.
-        family_counts = Counter(f for f in result.component_families if f in ("H", "V"))
-        has_duplicate_family = any(c > 1 for c in family_counts.values())
         row_i, row_j = tiles_by_index[i].nominal_row, tiles_by_index[j].nominal_row
         # side_by_side: tiles differ in column, same row — the shared strip
         # is narrow (X-overlap) but spans the tile's full height, so it
@@ -226,6 +299,8 @@ def main():
         # see the plan/session notes; this is not a code assumption, just a
         # label for the report below.
         adjacency = "side_by_side" if row_i == row_j else "stacked"
+        stem_i = tile_mask_lookup[i][0] if tile_mask_lookup[i] is not None else None
+        stem_j = tile_mask_lookup[j][0] if tile_mask_lookup[j] is not None else None
         record = {
             "tile_i": i,
             "tile_j": j,
@@ -234,25 +309,25 @@ def main():
             # scoped to just the chosen block and shares no relationship
             # with these whole-acquisition global indices. None if this tile
             # was never grid-cleaned (no mask at all).
-            "stem_i": mi[0] if mi is not None else None,
-            "stem_j": mj[0] if mj is not None else None,
+            "stem_i": stem_i,
+            "stem_j": stem_j,
             "nominal_row_i": row_i,
             "nominal_col_i": tiles_by_index[i].nominal_col,
             "nominal_row_j": row_j,
             "nominal_col_j": tiles_by_index[j].nominal_col,
             "adjacency": adjacency,
+            # Persisted purely for reproducibility/manual inspection — Stage 0's
+            # own classification above and inspect_edges.py both recompute this
+            # live via overlap_rect_local instead of reading it back from here.
+            "local_i": list(local_i),
+            "local_j": list(local_j),
             "category": result.category,
-            "component_angles": result.component_angles,
-            "component_families": result.component_families,
-            "has_duplicate_family": has_duplicate_family,
+            "num_h_boxes": result.num_h_boxes,
+            "num_v_boxes": result.num_v_boxes,
         }
         edge_records.append(record)
         if result.category in MULTI_LINE_CATEGORIES:
             multi_line_edges.append(record)
-        if has_duplicate_family:
-            duplicate_family_edges.append(record)
-        if result.category == "unclear_single_line":
-            unclear_edges.append(record)
 
     crosstab = Counter((r["adjacency"], r["category"]) for r in edge_records)
     adjacency_category_crosstab = {
@@ -263,11 +338,10 @@ def main():
     # Geometric magnitudes — these are the numbers that end up in the
     # manuscript, so report them directly rather than leaving them to be
     # recomputed by hand from config/metadata each time.
-    tile_h_px, tile_w_px = (float(x) for x in aligner.metadata.tile_size(0))
     overlap_width_px_x = stitching_config.overlap * tile_w_px  # side_by_side strip width
     overlap_width_px_y = stitching_config.overlap * tile_h_px  # stacked strip height
-    pitch_h_px, n_h_lines = measure_pitch_px(tiles, aligner, get_mask, "H")
-    pitch_v_px, n_v_lines = measure_pitch_px(tiles, aligner, get_mask, "V")
+    pitch_h_px, n_h_lines = measure_pitch_px(tiles, aligner, get_detections_for_tile, Orientation.HORIZONTAL)
+    pitch_v_px, n_v_lines = measure_pitch_px(tiles, aligner, get_detections_for_tile, Orientation.VERTICAL)
     expected_pitch_px = (
         args.reticle_pitch_um / stitching_config.pixel_size if args.reticle_pitch_um is not None else None
     )
@@ -277,8 +351,9 @@ def main():
         "overlap_fraction_config": stitching_config.overlap,
         "overlap_width_px_x_side_by_side": overlap_width_px_x,
         "overlap_width_px_y_stacked": overlap_width_px_y,
-        # Measured directly from detected line positions in full tile masks
-        # (not from declared/config metadata) — see measure_pitch_px().
+        # Measured directly from real detected line centroids (not from
+        # declared/config metadata, not re-fit from mask pixels) — see
+        # measure_pitch_px().
         "measured_pitch_h_px": pitch_h_px,
         "measured_pitch_h_num_lines": n_h_lines,
         "measured_pitch_v_px": pitch_v_px,
@@ -291,8 +366,6 @@ def main():
         "pitch_v_over_overlap_x": (pitch_v_px / overlap_width_px_x) if pitch_v_px else None,
         "pitch_h_over_overlap_y": (pitch_h_px / overlap_width_px_y) if pitch_h_px else None,
     }
-
-    unclear_angles = [a for r in unclear_edges for a in r["component_angles"]]
 
     tile_records = [
         {
@@ -309,12 +382,11 @@ def main():
         "raw_dir": os.path.abspath(args.raw_dir),
         "config_path": os.path.abspath(args.config),
         "raw_format_report": format_report,
+        "mask_consistency_spotcheck": mask_consistency_report,
         "num_tiles": len(tiles),
         "num_edges": len(edges),
         "category_counts": dict(counts),
         "num_multi_line_edges": len(multi_line_edges),
-        "num_duplicate_family_edges": len(duplicate_family_edges),
-        "num_unclear_single_line_edges": len(unclear_edges),
         "adjacency_category_crosstab": adjacency_category_crosstab,
         "geometry": geometry_report,
         "tiles": tile_records,
@@ -325,19 +397,18 @@ def main():
     with open(args.out, "w") as f:
         json_utils.dump(output, f)
 
-    print(f"Tiles: {len(tiles)}  Edges: {len(edges)}")
+    print(f"Mask-consistency spot-check: {mask_consistency_report['num_checked']} tiles checked, "
+          f"{mask_consistency_report['num_mismatched']} mismatched.")
+    if mask_consistency_report["num_mismatched"]:
+        print("  MISMATCH — detection is not reproducing the masks that were actually persisted. "
+              "Resolve this before trusting anything below (Decision 5). "
+              f"First mismatch: {mask_consistency_report['mismatches'][0]}")
+
+    print(f"\nTiles: {len(tiles)}  Edges: {len(edges)}")
     print(f"Category counts: {dict(counts)}")
     print(f"Multi-line edges found: {len(multi_line_edges)}"
           + (" — manuscript's 'at most one line' assumption may not hold; inspect these." if multi_line_edges else " — consistent with the manuscript's assumption."))
-    print(f"Duplicate-same-family edges found: {len(duplicate_family_edges)}"
-          + (" — same orientation appearing twice in one overlap; either a real anomaly or the classifier fragmenting one line — inspect these." if duplicate_family_edges else " — consistent with at most one line per orientation per tile."))
-    print(f"Unclear_single_line edges found: {len(unclear_edges)}"
-          + (f" — angles: min={min(unclear_angles):.1f} max={max(unclear_angles):.1f} "
-             f"mean={sum(unclear_angles)/len(unclear_angles):.1f}. If this count is large, "
-             "either the angle tolerance around 1.7/-88.3 is miscalibrated, or the lines are "
-             "genuinely more tilted than declared — that would be a real finding about this data."
-             if unclear_edges else " — none; angle tolerance looks consistent with the data."))
-    print(f"\nGeometry (from config + measured directly from mask line positions):")
+    print(f"\nGeometry (from config + measured directly from real detected line centroids):")
     print(f"  Tile size: {geometry_report['tile_size_px']['height']:.0f} x {geometry_report['tile_size_px']['width']:.0f} px"
           f"  pixel_size={geometry_report['pixel_size_um']} um/px  overlap_fraction(config)={geometry_report['overlap_fraction_config']}")
     print(f"  Overlap width: X (side_by_side strip) = {overlap_width_px_x:.1f} px, "

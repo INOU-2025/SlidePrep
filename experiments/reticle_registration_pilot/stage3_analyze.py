@@ -43,6 +43,7 @@ import argparse
 import json
 import math
 import os
+import statistics
 from collections import defaultdict, Counter
 
 from common import json_utils
@@ -98,6 +99,7 @@ def join_block_edges(stage0: dict, stage2: dict) -> tuple[list[dict], int]:
 
         joined.append({
             "category": e["category"],
+            "adjacency": e["adjacency"],
             "local_i": li,
             "local_j": lj,
             "stem_i": stem_i,
@@ -134,6 +136,71 @@ def error_distributions(joined_edges: list[dict]) -> dict:
             else:
                 result[cat][arm] = {"n": 0}
     return result
+
+
+def error_stats(values: list[float]) -> dict:
+    """n, median, and IQR (Q1/Q3, inclusive/linear-interpolation method) of a
+    pre-threshold error sample. Unlike a discard count (a thresholded
+    binary), this doesn't hide the size of the underlying change — reported
+    even for cells where nothing crossed the threshold at all."""
+    if not values:
+        return {"n": 0, "median": None, "q25": None, "q75": None, "iqr": None}
+    if len(values) == 1:
+        v = values[0]
+        return {"n": 1, "median": v, "q25": v, "q75": v, "iqr": 0.0}
+    q25, _, q75 = statistics.quantiles(values, n=4, method="inclusive")
+    return {"n": len(values), "median": statistics.median(values), "q25": q25, "q75": q75, "iqr": q75 - q25}
+
+
+def category_adjacency_breakdown(joined_edges: list[dict]) -> dict:
+    """Every (category, adjacency) cell — none/horizontal_line/vertical_line/
+    both_present_separate/both_present_merged x side_by_side/stacked — with,
+    per arm: total/kept/discarded_by_error/discarded_by_shift/discard_rate,
+    plus the pre-threshold error distribution (n/median/IQR) over ALL edges
+    in the cell regardless of kept/discarded status. Pure regrouping of
+    Stage 0's adjacency field and Stage 2's already-captured per-edge data —
+    no new registration, no new preparation.
+    """
+    result = {}
+    for cat in CATEGORIES:
+        result[cat] = {}
+        for adjacency in ("side_by_side", "stacked"):
+            cell_edges = [e for e in joined_edges if e["category"] == cat and e["adjacency"] == adjacency]
+            total = len(cell_edges)
+            by_arm = {}
+            for arm in ("control_a", "control_b", "treatment"):
+                arm_edges = [e[arm] for e in cell_edges]
+                kept = sum(1 for a in arm_edges if a["kept_by_threshold"])
+                discarded_by_error = sum(1 for a in arm_edges if a["discard_reason"] in ("error", "both"))
+                discarded_by_shift = sum(1 for a in arm_edges if a["discard_reason"] in ("shift", "both"))
+                by_arm[arm] = {
+                    "kept": kept,
+                    "discarded_by_error": discarded_by_error,
+                    "discarded_by_shift": discarded_by_shift,
+                    "discard_rate": ((total - kept) / total) if total else None,
+                    "error_pre_threshold": error_stats([a["error_pre_threshold"] for a in arm_edges]),
+                }
+            result[cat][adjacency] = {"total_edges": total, "by_arm": by_arm}
+    return result
+
+
+def print_category_adjacency_breakdown(breakdown: dict) -> None:
+    print("\nCategory x adjacency breakdown (per arm: kept / discarded_by_error / discarded_by_shift / "
+          "discard_rate; error_pre_threshold median [Q1, Q3]):")
+    for cat in CATEGORIES:
+        for adjacency in ("side_by_side", "stacked"):
+            cell = breakdown[cat][adjacency]
+            total = cell["total_edges"]
+            print(f"  {cat:22s} {adjacency:13s} (n={total})")
+            for arm in ("control_a", "control_b", "treatment"):
+                a = cell["by_arm"][arm]
+                rate = f"{a['discard_rate']:.1%}" if a["discard_rate"] is not None else "n/a"
+                es = a["error_pre_threshold"]
+                err = (f"median={es['median']:.4f} [{es['q25']:.4f}, {es['q75']:.4f}]"
+                       if es["n"] else "n/a")
+                print(f"      {arm:10s} kept={a['kept']:4d}  disc_error={a['discarded_by_error']:4d}  "
+                      f"disc_shift={a['discarded_by_shift']:4d}  discard_rate={rate:>6s}  "
+                      f"error_pre_threshold: {err}")
 
 
 def transition_counts(joined_edges: list[dict]) -> dict:
@@ -322,6 +389,7 @@ def main():
         "num_skipped_edges": num_skipped,
         "discarded_edge_counts": discarded_counts(joined_edges),
         "error_distributions": error_distributions(joined_edges),
+        "category_adjacency_breakdown": category_adjacency_breakdown(joined_edges),
         "transition_counts_control_a_to_treatment": transition_counts(joined_edges),
         "common_threshold_cross_check": common_threshold_cross_check(joined_edges, stage2),
         "paired_delta_shift_decomposition": paired_decomposition(joined_edges),
@@ -347,6 +415,8 @@ def main():
               "that has to be accounted for before the control-vs-treatment comparison means anything.")
 
     print(f"\nDiscarded-edge counts: {json.dumps(report['discarded_edge_counts'], indent=2)}")
+
+    print_category_adjacency_breakdown(report["category_adjacency_breakdown"])
 
     decomp = report["paired_delta_shift_decomposition"]
     for cat, entries in decomp["by_category"].items():
