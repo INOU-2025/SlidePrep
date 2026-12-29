@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from logging import Logger, getLogger
 
@@ -8,6 +9,27 @@ from .models import DetectionStrategy, DetectionRegion, Orientation
 from .template_utils import generate_blurred_template, perform_template_matching
 from .image_preprocessing import create_detection_mask, ImagePreprocessingCache
 from .contour_analysis import filter_contours_by_border_zone, analyze_contour
+
+
+@dataclass
+class OrientationStages:
+    """Intermediate results of one strategy for one orientation.
+
+    Attributes:
+        mask: Thresholded template-matching response (255 where response < threshold),
+            in template top-left coordinates.
+        candidates: All contours found in the mask (uncorrected).
+        rejected_area: Offset-corrected contours dropped for being below ``min_contour_area``.
+        rejected_zone: Offset-corrected contours that passed the area check but lie
+            outside the border strip (border strategies only).
+        final: Offset-corrected ``{'contour', 'zone'}`` dicts kept by the detector.
+    """
+
+    mask: np.ndarray
+    candidates: List[np.ndarray]
+    rejected_area: List[np.ndarray]
+    rejected_zone: List[np.ndarray]
+    final: List[dict] = field(default_factory=list)
 
 
 class TemplateCache:
@@ -160,11 +182,14 @@ class AdaptiveLineDetector:
             corrected.append({'contour': corrected_contour, 'zone': zone})
         return corrected
 
-    def _detect_single_orientation(self, image: np.ndarray, strategy: DetectionStrategy,
-                                   orientation: Orientation) -> List[dict]:
+    def detect_single_orientation_stages(self, image: np.ndarray, strategy: DetectionStrategy,
+                                         orientation: Orientation) -> OrientationStages:
         """
-        Detect lines for a single orientation with a specific strategy.
-        Uses cached preprocessing and templates for better performance.
+        Detect lines for a single orientation with a specific strategy, keeping intermediates.
+
+        Uses cached preprocessing and templates for better performance. The
+        returned ``final`` contours are what the pipeline uses; the other fields
+        expose why candidates were dropped (for debugging and visualization).
         """
         config = self.configs[strategy]
 
@@ -175,23 +200,26 @@ class AdaptiveLineDetector:
         response_map = perform_template_matching(inverted, templates)
         mask = create_detection_mask(response_map, self.threshold)  # Use global threshold
 
-        # Find contours using mask (mask not needed beyond this point)
         contours, _ = cv2.findContours(
             mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         # Filter by minimum area first (early filtering for performance)
         min_area = config["min_contour_area"]
-        area_filtered_contours = [
-            cnt for cnt in contours if cv2.contourArea(cnt) >= min_area
-        ]
+        area_filtered_contours = []
+        rejected_area = []
+        for cnt in contours:
+            (area_filtered_contours if cv2.contourArea(cnt) >= min_area else rejected_area).append(cnt)
 
         # Filter contours for border strategies (only process area-valid contours)
+        rejected_zone: List[np.ndarray] = []
         if strategy != DetectionStrategy.GENERAL:
             # Only pass height and width, not full shape tuple
             height, width = image.shape[:2]
             border_filtered_contours = filter_contours_by_border_zone(
                 area_filtered_contours, (height, width), config['border_thickness'], orientation
             )
+            kept_ids = {id(item['contour']) for item in border_filtered_contours}
+            rejected_zone = [cnt for cnt in area_filtered_contours if id(cnt) not in kept_ids]
         else:
             border_filtered_contours = [{'contour': cnt, 'zone': DetectionRegion.CENTER} for cnt in area_filtered_contours]
 
@@ -199,7 +227,23 @@ class AdaptiveLineDetector:
         final_contours = self._apply_template_offset_correction(
             border_filtered_contours, config, orientation)
 
-        return final_contours
+        def corrected(cnts: List[np.ndarray]) -> List[np.ndarray]:
+            items = [{'contour': cnt, 'zone': None} for cnt in cnts]
+            return [item['contour'] for item in
+                    self._apply_template_offset_correction(items, config, orientation)]
+
+        return OrientationStages(
+            mask=mask,
+            candidates=list(contours),
+            rejected_area=corrected(rejected_area),
+            rejected_zone=corrected(rejected_zone),
+            final=final_contours,
+        )
+
+    def _detect_single_orientation(self, image: np.ndarray, strategy: DetectionStrategy,
+                                   orientation: Orientation) -> List[dict]:
+        """Detect lines for a single orientation with a specific strategy."""
+        return self.detect_single_orientation_stages(image, strategy, orientation).final
 
     def detect_lines(self, image: np.ndarray) -> Dict[str, Any]:
         """Detect lines using adaptive strategy progression."""

@@ -65,6 +65,16 @@ python src/utils/binarization/evaluate_binarization_methods.py path/to/config.js
 # or a subset: --methods otsu,adaptive,combined_differential
 ```
 
+Compare grid detection (template matching vs. standard and probabilistic Hough) — see [GRID_DETECTION_EVALUATION.md](GRID_DETECTION_EVALUATION.md):
+
+```bash
+python src/utils/detection/evaluate_detection_methods.py path/to/config.json
+# figures of the template matcher's 3 search stages, per tile:
+python src/utils/detection/visualize_detection_strategies.py path/to/config.json
+# inpainting mask after grid refinement, per tile:
+python src/utils/detection/render_inpaint_masks.py path/to/config.json
+```
+
 ## 📖 What Each Document Covers
 
 ### BINARIZATION_METHODS_GUIDE.md
