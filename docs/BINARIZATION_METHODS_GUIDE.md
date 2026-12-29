@@ -216,7 +216,7 @@ python src/utils/binarization/evaluate_binarization_methods.py config/test/binar
 python src/utils/binarization/evaluate_binarization_methods.py config/test/binarization.json --methods otsu,adaptive
 ```
 
-The script writes one folder of binarized PNGs per method and logs white-pixel percentages and success/failure counts. See [`docs/BINARIZATION_EVALUATION.md`](BINARIZATION_EVALUATION.md) for full details.
+The script writes one folder of binarized PNGs per method and logs foreground percentages and success/failure counts. All outputs use the same polarity: foreground black on a white background. See [`docs/BINARIZATION_EVALUATION.md`](BINARIZATION_EVALUATION.md) for full details.
 
 ## Integration with Production System
 

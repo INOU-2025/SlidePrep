@@ -3,7 +3,8 @@
 Calls :class:`~src.utils.binarization.BinarizationMethods` directly (not the
 pipeline's ``BinarizationStep``, which only runs the production method) and
 writes one binarized PNG per image into a folder per method for visual
-side-by-side comparison.
+side-by-side comparison. All outputs use the same polarity: foreground black
+(0) on a white (255) background.
 
 Usage:
     python src/utils/binarization/evaluate_binarization_methods.py <config> [--methods otsu,adaptive]
@@ -12,7 +13,6 @@ Usage:
 import argparse
 import os
 import sys
-from glob import glob
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,7 +23,26 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from src.utils.binarization import BinarizationMethods, ThresholdMethod
-from src.utils.image_utils import get_supported_image_patterns, filter_images_by_suffix
+from src.utils.image_utils import find_images, get_supported_image_patterns
+
+# Methods whose default output marks the dark (foreground) class white (255).
+# Their results are inverted so every method shows black foreground on a
+# white background. Inverting the output, rather than passing invert=True,
+# keeps each method's behavior unchanged (e.g. morphological "close" still
+# acts on the foreground).
+WHITE_FOREGROUND_METHODS = frozenset({
+    ThresholdMethod.GLOBAL,
+    ThresholdMethod.OTSU,
+    ThresholdMethod.LINE_ENHANCED,
+    ThresholdMethod.MORPHOLOGICAL,
+})
+
+
+def to_black_foreground(binary: np.ndarray, method: ThresholdMethod) -> np.ndarray:
+    """Return binary with foreground black (0) on white (255), whatever the method's convention."""
+    if method in WHITE_FOREGROUND_METHODS:
+        return cv2.bitwise_not(binary)
+    return binary
 
 
 def parse_methods(spec: Optional[str]) -> List[ThresholdMethod]:
@@ -58,15 +77,6 @@ def parse_methods(spec: Optional[str]) -> List[ThresholdMethod]:
     if not methods:
         raise ValueError(f"No methods given. Valid methods: {', '.join(valid)}")
     return methods
-
-
-def find_images(input_folder: str, suffix_filter: str) -> List[str]:
-    """Return sorted paths of supported images in input_folder matching suffix_filter."""
-    images = []
-    for ext in get_supported_image_patterns():
-        images.extend(glob(os.path.join(input_folder, ext)))
-        images.extend(glob(os.path.join(input_folder, ext.upper())))
-    return sorted(set(filter_images_by_suffix(images, suffix_filter)))
 
 
 def method_output_dir(output_base: str, method: ThresholdMethod) -> str:
@@ -119,7 +129,8 @@ def run_evaluation(
         for method in methods:
             method_stats = stats["methods"][method.value]
             try:
-                result_image = binarizer.apply_method(method, gray.copy())
+                result_image = to_black_foreground(
+                    binarizer.apply_method(method, gray.copy()), method)
                 output_path = os.path.join(
                     method_output_dir(output_base, method), f"{base_name}_binarized.png")
                 if not cv2.imwrite(output_path, result_image):
@@ -128,9 +139,9 @@ def run_evaluation(
                 method_stats["success"] += 1
                 method_stats["files"].append(output_path)
 
-                white_percent = 100 * np.sum(result_image == 255) / result_image.size
+                foreground_percent = 100 * np.sum(result_image == 0) / result_image.size
                 logger.info(
-                    f"  ✓ {method.value}: {white_percent:.1f}% white pixels → {output_path}")
+                    f"  ✓ {method.value}: {foreground_percent:.1f}% foreground (black) pixels → {output_path}")
             except Exception as e:
                 method_stats["failed"] += 1
                 logger.error(f"  ✗ {method.value}: Error - {e}")

@@ -1,6 +1,7 @@
 """Filesystem and format helpers for loading and filtering pipeline input images."""
 
 import os
+from glob import glob
 from typing import List, Tuple
 
 import numpy as np
@@ -49,6 +50,15 @@ def filter_images_by_suffix(image_paths: list[str], suffix: str) -> list[str]:
             filtered_paths.append(path)
 
     return filtered_paths
+
+
+def find_images(input_folder: str, suffix_filter: str) -> List[str]:
+    """Return sorted paths of supported images in input_folder matching suffix_filter."""
+    images = []
+    for pattern in get_supported_image_patterns():
+        images.extend(glob(os.path.join(input_folder, pattern)))
+        images.extend(glob(os.path.join(input_folder, pattern.upper())))
+    return sorted(set(filter_images_by_suffix(images, suffix_filter)))
 
 
 def convert_image_mode(image: np.ndarray, mode: str) -> np.ndarray:

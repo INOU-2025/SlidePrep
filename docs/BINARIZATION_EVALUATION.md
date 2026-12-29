@@ -49,19 +49,31 @@ if it is set, otherwise `general.output_path`, joined with
 
 - **Images.** One 0/255 PNG per input image per method, in a folder named
   after the method.
-- **Log.** For each image and method, the log records the white-pixel
-  percentage, or the error if the method failed. A final summary gives
+- **Log.** For each image and method, the log records the foreground (black)
+  pixel percentage, or the error if the method failed. A final summary gives
   success and failure counts per method. With `log_to_console: false` the
   summary appears only in the log file. The script prints the output folder
   when it finishes.
 
 No ground truth is used, so the script reports no quality metrics.
 
-**Polarity caveat:** methods do not share a foreground convention.
-`combined_differential` and `multi_otsu` mark the dark class as 0 (black).
-`global`, `otsu`, `adaptive` and `morphological` (default `invert=False`)
-mark it as 255 (white). The white-pixel percentage therefore cannot be
-compared directly across methods.
+**Polarity:** every output marks the foreground black (0) on a white (255)
+background, so images and foreground percentages are directly comparable.
+The methods themselves don't share a convention. With default parameters,
+`global`, `otsu`, `line_enhanced` and `morphological` mark the dark class
+white, so the script inverts their output (see `WHITE_FOREGROUND_METHODS`).
+It inverts the *output* rather than passing `invert=True`, so each method
+behaves exactly as it normally does. For example, `morphological`'s close
+still acts on the foreground. `adaptive`, `multi_otsu` and
+`combined_differential` already mark the dark class black and are unchanged.
+Calling `BinarizationMethods` directly still returns each method's native
+polarity.
+
+Some differences between methods reflect how they work, not polarity:
+`adaptive` thresholds against the local mean, so the interior of a dark
+region wider than its block (11 px by default) comes out white.
+`combined_differential` deliberately removes compact blobs (area 300–1500 px,
+aspect ratio ≤ 1.5) as spurious cellular content.
 
 ## Configuration
 
